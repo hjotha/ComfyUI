@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 UA = "ComfyUI-VRAM-Stream/0.1"
@@ -69,6 +70,7 @@ class DiskTee:
         self.path = path
         self.size = size
         self.written = 0
+        self.error = None
         self.part = path + ".part"
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self._fd = os.open(self.part, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
@@ -79,7 +81,6 @@ class DiskTee:
         LOG.info("disk tee: %s", path)
 
     def put(self, offset, blob):
-        self.written += len(blob)
         self._q.put((offset, blob))
 
     def _run(self):
@@ -87,15 +88,22 @@ class DiskTee:
             item = self._q.get()
             if item is None:
                 return
+            if self.error is not None:
+                continue
             offset, blob = item
-            os.pwrite(self._fd, blob, offset)
+            try:
+                os.pwrite(self._fd, blob, offset)
+            except OSError as exc:
+                self.error = exc
+                continue
+            self.written += len(blob)
 
     def close(self):
         self._q.put(None)
         self._t.join()
-        if self.written != self.size:
-            LOG.warning("disk tee incomplete (%d/%d bytes), discarding",
-                        self.written, self.size)
+        if self.error is not None or self.written != self.size:
+            LOG.warning("disk tee incomplete (%d/%d bytes, error=%s), discarding",
+                        self.written, self.size, self.error)
             self.abort()
             return
         os.fsync(self._fd)
@@ -104,9 +112,13 @@ class DiskTee:
         LOG.info("cached on disk: %s", self.path)
 
     def abort(self):
-        self._q.put(None)
-        self._t.join()
-        os.close(self._fd)
+        if self._t.is_alive():
+            self._q.put(None)
+            self._t.join()
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
         try:
             os.unlink(self.part)
         except OSError:
@@ -187,10 +199,26 @@ class RemoteGGUF:
                 self.bytes_fetched += want
                 self.requests += 1
                 return data
+            except urllib.error.HTTPError as exc:
+                last = exc
+                if exc.code in (401, 403, 410) and attempt + 1 < self.retries:
+                    self._refresh_url()
+                    continue
+                time.sleep(min(0.25 * (2**attempt), 4.0))
             except Exception as exc:
                 last = exc
                 time.sleep(min(0.25 * (2**attempt), 4.0))
         raise RemoteGGUFError(f"range {start}-{end} failed after {self.retries}: {last}")
+
+    def _refresh_url(self):
+        size, final, etag = self._probe()
+        if size != self.size:
+            raise RemoteGGUFError(
+                f"remote file changed during download ({self.size} -> {size})"
+            )
+        self.final_url = final
+        self.etag = etag
+        LOG.info("refreshed expiring url for %s", self.url)
 
     # -- header ----------------------------------------------------------
     def _open_header(self):

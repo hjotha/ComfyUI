@@ -1,8 +1,8 @@
 """ComfyUI nodes that load GGUF models straight from HTTP into the state dict.
 
 Equivalent of beellama.cpp ``--hf-stream-vram``: no full local copy is needed,
-payload bytes go from the network into host buffers (pinned when available) and
-are handed to ComfyUI's normal model loader.
+payload bytes go from the network into host buffers and are handed to ComfyUI's
+normal model loader. A background tee writes the file to disk for later loads.
 """
 from __future__ import annotations
 

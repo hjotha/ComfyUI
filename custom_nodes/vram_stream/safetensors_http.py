@@ -13,6 +13,7 @@ import queue
 import struct
 import threading
 import time
+import urllib.error
 
 try:  # package import inside ComfyUI
     from .http_gguf import DiskTee, RemoteGGUFError, _open
@@ -109,10 +110,26 @@ class RemoteSafetensors:
                 self.bytes_fetched += want
                 self.requests += 1
                 return data
+            except urllib.error.HTTPError as exc:
+                last = exc
+                if exc.code in (401, 403, 410) and attempt + 1 < self.retries:
+                    self._refresh_url()
+                    continue
+                time.sleep(min(0.25 * (2**attempt), 4.0))
             except Exception as exc:  # noqa: BLE001
                 last = exc
                 time.sleep(min(0.25 * (2**attempt), 4.0))
         raise RemoteGGUFError(f"range {start}-{end} failed after {self.retries}: {last}")
+
+    def _refresh_url(self):
+        size, final, etag = self._probe()
+        if size != self.size:
+            raise RemoteGGUFError(
+                f"remote file changed during download ({self.size} -> {size})"
+            )
+        self.final_url = final
+        self.etag = etag
+        LOG.info("refreshed expiring url for %s", self.url)
 
     def _read_header(self):
         if self.size < 9:
