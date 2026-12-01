@@ -69,6 +69,7 @@ class DiskTee:
     def __init__(self, path, size):
         self.path = path
         self.size = size
+        self.expected = size
         self.written = 0
         self.error = None
         self.part = path + ".part"
@@ -101,9 +102,9 @@ class DiskTee:
     def close(self):
         self._q.put(None)
         self._t.join()
-        if self.error is not None or self.written != self.size:
+        if self.error is not None or self.written != self.expected:
             LOG.warning("disk tee incomplete (%d/%d bytes, error=%s), discarding",
-                        self.written, self.size, self.error)
+                        self.written, self.expected, self.error)
             self.abort()
             return
         os.fsync(self._fd)
@@ -153,6 +154,10 @@ class RemoteGGUF:
             if len(head) < self.reader.data_offset:
                 head = self.get_range(0, self.reader.data_offset - 1)
             self._tee.put(0, head[: self.reader.data_offset])
+            # alignment gaps between tensors stay sparse zeros, same as the source
+            self._tee.expected = self.reader.data_offset + sum(
+                t.n_bytes for t in self.reader.tensors
+            )
 
 
 

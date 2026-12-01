@@ -229,6 +229,9 @@ class RemoteSafetensors:
             if dtype is None:
                 raise RemoteGGUFError(f"unsupported safetensors dtype {dtype_name} for {name}")
             buf = buffers[name]
+            if len(buf) == 0:
+                sd[name] = torch.empty(meta["shape"], dtype=dtype)
+                continue
             tensor = torch.frombuffer(buf, dtype=dtype).view(*meta["shape"])
             sd[name] = tensor
         LOG.info("safetensors state dict built in %.1fs (%d tensors)",
