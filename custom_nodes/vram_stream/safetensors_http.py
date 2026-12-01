@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import struct
 import threading
 import time
 
 try:  # package import inside ComfyUI
-    from .http_gguf import RemoteGGUFError, _open
+    from .http_gguf import DiskTee, RemoteGGUFError, _open
 except ImportError:  # standalone selftest
-    from http_gguf import RemoteGGUFError, _open
+    from http_gguf import DiskTee, RemoteGGUFError, _open
 
 LOG = logging.getLogger("vram_stream")
 
@@ -40,7 +41,7 @@ DTYPES = {
 
 
 class RemoteSafetensors:
-    def __init__(self, url, workers=8, chunk_mb=8, retries=4, timeout=60):
+    def __init__(self, url, workers=8, chunk_mb=8, retries=4, timeout=60, cache_path=None):
         self.url = url
         self.workers = max(1, int(workers))
         self.chunk_bytes = max(1, int(chunk_mb)) * 1024 * 1024
@@ -49,6 +50,14 @@ class RemoteSafetensors:
         self.bytes_fetched = 0
         self.requests = 0
         self.size, self.final_url, self.etag = self._probe()
+        self.cache_path = cache_path
+        self.cache_hit = False
+        self._tee = None
+        if cache_path and os.path.exists(cache_path) and os.path.getsize(cache_path) == self.size:
+            self.cache_hit = True
+            LOG.info("safetensors cache hit: %s", cache_path)
+        elif cache_path:
+            self._tee = DiskTee(cache_path, self.size)
         self.header_len, self.header, self.data_start = self._read_header()
         self.tensors = {
             name: meta for name, meta in self.header.items() if name != "__metadata__"
@@ -108,11 +117,19 @@ class RemoteSafetensors:
     def _read_header(self):
         if self.size < 9:
             raise RemoteGGUFError("file too small to be safetensors")
+        if self.cache_hit:
+            with open(self.cache_path, "rb") as fh:
+                (n,) = struct.unpack("<Q", fh.read(8))
+                header = json.loads(fh.read(n).decode("utf-8"))
+            return n, header, 8 + n
         raw = self.get_range(0, 7)
         (n,) = struct.unpack("<Q", raw)
         if n <= 0 or n > self.size - 8:
             raise RemoteGGUFError(f"invalid safetensors header length {n}")
-        header = json.loads(self.get_range(8, 8 + n - 1).decode("utf-8"))
+        header_raw = self.get_range(8, 8 + n - 1)
+        header = json.loads(header_raw.decode("utf-8"))
+        if self._tee is not None:
+            self._tee.put(0, struct.pack("<Q", n) + header_raw)
         return n, header, 8 + n
 
     def fetch(self, names, progress=None):
@@ -146,6 +163,8 @@ class RemoteSafetensors:
                     blob = self.get_range(abs_off + self.data_start,
                                           abs_off + self.data_start + ln - 1)
                     buf[rel_off:rel_off + ln] = blob
+                    if self._tee is not None:
+                        self._tee.put(self.data_start + abs_off, blob)
                 except Exception as exc:  # noqa: BLE001
                     with lock:
                         errors.append(exc)
@@ -166,9 +185,13 @@ class RemoteSafetensors:
                 shown = done
                 progress(done, total)
         if errors:
+            if self._tee is not None:
+                self._tee.abort()
             raise errors[0]
         if progress:
             progress(total, total)
+        if self._tee is not None:
+            self._tee.close()
         elapsed = time.time() - started
         payload = sum(len(b) for b in buffers.values()) / 1048576.0
         LOG.info(

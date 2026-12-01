@@ -120,6 +120,19 @@ def build_state_dict(remote, reader, handle_prefix="model.diffusion_model.",
     return state_dict, extra
 
 
+def _cache_path(url, cache_dir):
+    import os
+    import urllib.parse
+
+    import folder_paths
+
+    base = os.path.basename(urllib.parse.urlparse(url).path) or "model.bin"
+    if not cache_dir:
+        dirs = folder_paths.get_folder_paths("diffusion_models")
+        cache_dir = dirs[0] if dirs else folder_paths.get_temp_directory()
+    return os.path.join(cache_dir, base)
+
+
 class UnetLoaderGGUFStream:
     @classmethod
     def INPUT_TYPES(cls):
@@ -131,6 +144,7 @@ class UnetLoaderGGUFStream:
             },
             "optional": {
                 "handle_prefix": ("STRING", {"default": "model.diffusion_model."}),
+                "cache_dir": ("STRING", {"default": ""}),
                 "dequant_dtype": (["default", "target", "float32", "float16", "bfloat16"],),
                 "patch_dtype": (["default", "target", "float32", "float16", "bfloat16"],),
                 "patch_on_device": ("BOOLEAN", {"default": False}),
@@ -143,7 +157,8 @@ class UnetLoaderGGUFStream:
     TITLE = "Unet Loader (GGUF, HTTP stream)"
 
     def load_unet(self, url, workers, chunk_mb, handle_prefix="model.diffusion_model.",
-                  dequant_dtype="default", patch_dtype="default", patch_on_device=False):
+                  cache_dir="", dequant_dtype="default", patch_dtype="default",
+                  patch_on_device=False):
         if not url or not url.startswith(("http://", "https://")):
             raise ValueError("url must be an http(s) URL of a .gguf file")
 
@@ -163,7 +178,8 @@ class UnetLoaderGGUFStream:
             ops.Linear.patch_dtype = getattr(torch, patch_dtype)
 
         t0 = time.time()
-        remote = RemoteGGUF(url, workers=workers, chunk_mb=chunk_mb)
+        cache_path = _cache_path(url, cache_dir)
+        remote = RemoteGGUF(url, workers=workers, chunk_mb=chunk_mb, cache_path=cache_path)
         bar = comfy.utils.ProgressBar(0)
         state = {"total": 0, "shown": 0}
 
@@ -178,9 +194,14 @@ class UnetLoaderGGUFStream:
                 state["shown"] = done
                 bar.update_absolute(done, total)
 
-        sd, extra = build_state_dict(
-            remote, remote.reader, handle_prefix=handle_prefix, progress=progress
-        )
+        if remote.cache_hit:
+            sd, extra = pkg.loader.gguf_sd_loader(cache_path, handle_prefix=handle_prefix)
+            case = "disk_cache"
+        else:
+            sd, extra = build_state_dict(
+                remote, remote.reader, handle_prefix=handle_prefix, progress=progress
+            )
+            case = "stream"
         download_s = time.time() - t0
 
         kwargs = {}
@@ -202,8 +223,8 @@ class UnetLoaderGGUFStream:
         model = nodes_mod.GGUFModelPatcher.clone(model)
         model.patch_on_device = patch_on_device
         LOG.info(
-            "case=stream url=%s bytes=%d download_s=%.1f total_s=%.1f mib_s=%.1f workers=%d chunk_mb=%d",
-            url, remote.size, download_s, time.time() - t0,
+            "case=%s url=%s bytes=%d download_s=%.1f total_s=%.1f mib_s=%.1f workers=%d chunk_mb=%d",
+            case, url, remote.size, download_s, time.time() - t0,
             (remote.size / 1048576.0) / max(download_s, 1e-6), workers, chunk_mb,
         )
         del sd
@@ -223,6 +244,7 @@ class UnetLoaderSafetensorsStream:
                     ["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],
                     {"advanced": True},
                 ),
+                "cache_dir": ("STRING", {"default": ""}),
             },
         }
 
@@ -231,7 +253,7 @@ class UnetLoaderSafetensorsStream:
     CATEGORY = "bootleg/stream"
     TITLE = "Unet Loader (safetensors, HTTP stream)"
 
-    def load_unet(self, url, workers, chunk_mb, weight_dtype="default"):
+    def load_unet(self, url, workers, chunk_mb, weight_dtype="default", cache_dir=""):
         if not url or not url.startswith(("http://", "https://")):
             raise ValueError("url must be an http(s) URL of a .safetensors file")
 
@@ -240,7 +262,9 @@ class UnetLoaderSafetensorsStream:
         from .safetensors_http import RemoteSafetensors
 
         t0 = time.time()
-        remote = RemoteSafetensors(url, workers=workers, chunk_mb=chunk_mb)
+        cache_path = _cache_path(url, cache_dir)
+        remote = RemoteSafetensors(url, workers=workers, chunk_mb=chunk_mb,
+                                   cache_path=cache_path)
         bar = comfy.utils.ProgressBar(0)
         state = {"total": 0, "shown": 0}
 
@@ -252,7 +276,13 @@ class UnetLoaderSafetensorsStream:
                 state["shown"] = done
                 bar.update_absolute(done, total)
 
-        sd, extra = remote.build_state_dict(progress=progress)
+        if remote.cache_hit:
+            sd, metadata = comfy.utils.load_torch_file(cache_path, return_metadata=True)
+            extra = {"metadata": metadata or {}, "arch_str": None}
+            case = "disk_cache"
+        else:
+            sd, extra = remote.build_state_dict(progress=progress)
+            case = "stream"
         download_s = time.time() - t0
 
         model_options = {}
@@ -273,9 +303,9 @@ class UnetLoaderSafetensorsStream:
         if model is None:
             raise RuntimeError(f"could not detect model type of {url}")
         LOG.info(
-            "case=stream_st url=%s bytes=%d download_s=%.1f total_s=%.1f mib_s=%.1f "
+            "case=%s_st url=%s bytes=%d download_s=%.1f total_s=%.1f mib_s=%.1f "
             "workers=%d chunk_mb=%d",
-            url, remote.size, download_s, time.time() - t0,
+            case, url, remote.size, download_s, time.time() - t0,
             (remote.size / 1048576.0) / max(download_s, 1e-6), workers, chunk_mb,
         )
         del sd
