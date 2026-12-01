@@ -211,5 +211,83 @@ class UnetLoaderGGUFStream:
         return (model,)
 
 
-NODE_CLASS_MAPPINGS = {"UnetLoaderGGUFStream": UnetLoaderGGUFStream}
-NODE_DISPLAY_NAME_MAPPINGS = {"UnetLoaderGGUFStream": "Unet Loader (GGUF/HTTP stream)"}
+class UnetLoaderSafetensorsStream:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "url": ("STRING", {"default": "", "multiline": False}),
+                "workers": ("INT", {"default": 8, "min": 1, "max": 32}),
+                "chunk_mb": ("INT", {"default": 8, "min": 1, "max": 64}),
+                "weight_dtype": (
+                    ["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],
+                    {"advanced": True},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "load_unet"
+    CATEGORY = "bootleg/stream"
+    TITLE = "Unet Loader (safetensors, HTTP stream)"
+
+    def load_unet(self, url, workers, chunk_mb, weight_dtype="default"):
+        if not url or not url.startswith(("http://", "https://")):
+            raise ValueError("url must be an http(s) URL of a .safetensors file")
+
+        import inspect
+
+        from .safetensors_http import RemoteSafetensors
+
+        t0 = time.time()
+        remote = RemoteSafetensors(url, workers=workers, chunk_mb=chunk_mb)
+        bar = comfy.utils.ProgressBar(0)
+        state = {"total": 0, "shown": 0}
+
+        def progress(done, total):
+            if total <= 0:
+                return
+            state["total"] = total
+            if done >= total or done - state["shown"] >= max(1, total // 200):
+                state["shown"] = done
+                bar.update_absolute(done, total)
+
+        sd, extra = remote.build_state_dict(progress=progress)
+        download_s = time.time() - t0
+
+        model_options = {}
+        if weight_dtype == "fp8_e4m3fn":
+            model_options["dtype"] = torch.float8_e4m3fn
+        elif weight_dtype == "fp8_e4m3fn_fast":
+            model_options["dtype"] = torch.float8_e4m3fn
+            model_options["fp8_optimizations"] = True
+        elif weight_dtype == "fp8_e5m2":
+            model_options["dtype"] = torch.float8_e5m2
+
+        kwargs = {}
+        if "metadata" in inspect.signature(
+            comfy.sd.load_diffusion_model_state_dict
+        ).parameters:
+            kwargs["metadata"] = extra.get("metadata", {})
+        model = comfy.sd.load_diffusion_model_state_dict(sd, model_options=model_options, **kwargs)
+        if model is None:
+            raise RuntimeError(f"could not detect model type of {url}")
+        LOG.info(
+            "case=stream_st url=%s bytes=%d download_s=%.1f total_s=%.1f mib_s=%.1f "
+            "workers=%d chunk_mb=%d",
+            url, remote.size, download_s, time.time() - t0,
+            (remote.size / 1048576.0) / max(download_s, 1e-6), workers, chunk_mb,
+        )
+        del sd
+        gc.collect()
+        return (model,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "UnetLoaderGGUFStream": UnetLoaderGGUFStream,
+    "UnetLoaderSafetensorsStream": UnetLoaderSafetensorsStream,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "UnetLoaderGGUFStream": "Unet Loader (GGUF/HTTP stream)",
+    "UnetLoaderSafetensorsStream": "Unet Loader (safetensors/HTTP stream)",
+}
